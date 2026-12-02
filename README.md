@@ -21,7 +21,7 @@
     .qmd/index.sqlite           # 同任何用戶嘅 private sqlite 完全分開
 ```
 
-Public 寫入（`POST /v1/folders`、`POST /v1/files` 加上 `library=public`）只准 `DOCHUB_PUBLIC_CURATORS` 裏面嘅 user id（逗號分隔）。名單空白就冇人可以寫 public。讀取只要有 `X-User-Id`。搜尋、讀檔、樹一律用 `library=private|public`（或 `visibility`），預設 private。唔好把兩套索引倒進同一個 sqlite。
+Public 寫入（`POST /v1/folders`、`POST /v1/files`、刪檔／刪資料夾，加上 `library=public`）只准 `DOCHUB_PUBLIC_CURATORS` 裏面嘅 user id（逗號分隔）。名單空白就冇人可以寫 public。讀取只要有 `X-User-Id`。搜尋、讀檔、樹一律用 `library=private|public`（或 `visibility`），預設 private。唔好把兩套索引倒進同一個 sqlite。
 
 把現有政策文件拷進 public（唔刪來源）：
 
@@ -55,6 +55,14 @@ export DOCHUB_DATA_ROOT="$HOME/Documents/dochub"
 PYTHONPATH=src python3 -m dochub serve
 ```
 
+UAT on this Mac (separate data root from PRD; shares the `qmd` binary):
+
+```bash
+./scripts/start-uat.sh
+```
+
+The script uses `.venv` (creates it with Python 3.12+ if missing). Defaults: data root `~/Documents/dochub`, bind `0.0.0.0`, port `8787`, public curator `1`. Override `DOCHUB_DATA_ROOT`, `DOCHUB_BIND`, `DOCHUB_PORT`, `DOCHUB_PUBLIC_CURATORS`, or `DOCHUB_QMD_BIN` before running.
+
 `serve` 預設連 worker 一齊開。分開跑：
 
 ```bash
@@ -80,10 +88,12 @@ X-User-Id: alice
 | GET | `/v1/health` | 可選 | 有 header 就附帶該用戶隊列數字 |
 | GET | `/v1/me` | 要 | 回傳 `user_id` |
 | POST | `/v1/folders` | 要 | 建立資料夾（inbox 同 markdown 同步） |
+| POST | `/v1/folders/delete` | 要 | 遞迴刪資料夾（inbox 同 markdown）；亦可用 `DELETE /v1/folders?path=` |
 | GET | `/v1/tree` | 要 | 該用戶資料夾樹；`?path=` 可睇子樹 |
 | POST | `/v1/files` | 要 | 落盤 + 入隊列 |
 | GET | `/v1/files` | 要 | 該用戶檔案列表 |
 | GET | `/v1/files/{id}` | 要 | 檔案 + 任務 |
+| DELETE | `/v1/files/{id}` | 要 | 刪檔（inbox + markdown + 登記）；亦可用 `POST /v1/files/delete` |
 | GET | `/v1/files/{id}/content?tree=inbox\|markdown` | 要 | 原檔或已轉 md |
 | POST | `/v1/search` | 要 | 即時代查，唔入隊列；可選 `path` 限資料夾；可用 `searches`（lex/vec/hyde）、`intent`、`rerank`（預設關）、`minScore`、`candidateLimit`；混合搜尋逾時或未就緒會自動退回關鍵字 |
 | GET | `/v1/status` | 要 | 索引狀態：`qmd update`/`embed` 完未、keyword/semantic 是否可用、collection context |
@@ -146,6 +156,37 @@ JSON：
 ```
 
 `markdown` 必填。成功回 `202`，body 含 `file` 同 `task`。原檔同 markdown 已經落盤；worker 稍後跑 `qmd update` / `qmd embed`。
+
+### 刪除
+
+刪檔同刪資料夾係即時硬刪：inbox 同 markdown 一齊刪，控制面登記一齊清。同一 `relative_path` 之後可以再上傳。搜尋索引由 worker 再跑一次 `qmd update`（同 embed）先至完全跟上；樹、列表、讀檔即時生效。
+
+按檔案 id：
+
+```bash
+curl -s -X DELETE "http://127.0.0.1:8787/v1/files/$FILE_ID" \
+  -H "X-User-Id: alice"
+```
+
+按 inbox 相對路徑（包括樹裏面未登記嘅檔）：
+
+```bash
+curl -s http://127.0.0.1:8787/v1/files/delete \
+  -H "X-User-Id: alice" \
+  -H "Content-Type: application/json" \
+  -d '{"path":"contracts/2024/report.pdf"}'
+```
+
+刪資料夾（連子孫一齊刪；上層資料夾會留低）：
+
+```bash
+curl -s http://127.0.0.1:8787/v1/folders/delete \
+  -H "X-User-Id: alice" \
+  -H "Content-Type: application/json" \
+  -d '{"path":"contracts/2024"}'
+```
+
+成功回 `200`，body 含 `deleted`；若有 markdown 被刪就會附帶 `task`（`kind: reindex`）。Public 庫一樣要 curator。
 
 ### 搜尋
 

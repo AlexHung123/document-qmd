@@ -82,3 +82,11 @@ class WorkerTests(unittest.TestCase):
         self.worker.process_one()
         update_roots = [c[1] for c in self.qmd.calls if c[0] == "update"]
         self.assertEqual(len(set(update_roots)), 2)
+
+    def test_reindex_task_runs_update_then_embed(self):
+        task = self.app.store.insert_reindex_task("alice", max_attempts=3, payload={"reason": "delete"})
+        self.assertTrue(self.worker.process_one())
+        self.assertEqual([c[0] for c in self.qmd.calls if c[0] != "init"], ["update", "embed"])
+        self.assertEqual(self.app.store.get_task(task.id).status, "succeeded")
+        root = (self.data / "users" / "alice").resolve()
+        self.assertEqual(Path(self.qmd.calls[-1][1]).resolve(), root)

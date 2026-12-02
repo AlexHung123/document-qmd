@@ -55,7 +55,7 @@ from .scope import (
 )
 from .searchreq import parse_search_body
 from .searchrun import HybridLimiter, search_with_fallback
-from .tree import build_inbox_tree, create_folder
+from .tree import DeleteConflict, build_inbox_tree, create_folder, delete_file, delete_folder
 from .util import atomic_write_bytes, atomic_write_text, new_id, sha256_bytes, utcnow_iso
 
 
@@ -226,14 +226,20 @@ class App:
                 return self._context(user_id, query)
             if method == "POST" and route == "/v1/files":
                 return self._upload(user_id, headers, body)
+            if method == "POST" and route == "/v1/files/delete":
+                return self._delete_file(user_id, body=body)
             if method == "POST" and route == "/v1/folders":
                 return self._create_folder(user_id, body)
+            if method == "POST" and route == "/v1/folders/delete":
+                return self._delete_folder(user_id, body=body)
+            if method == "DELETE" and route == "/v1/folders":
+                return self._delete_folder(user_id, query=query, body=body)
             if method == "GET" and route == "/v1/tree":
                 return self._tree(user_id, query)
             if method == "GET" and route == "/v1/files":
                 return self._list_files(user_id, query)
-            if method == "GET" and route.startswith("/v1/files/"):
-                return self._file_routes(user_id, route, query)
+            if method in {"GET", "DELETE"} and route.startswith("/v1/files/"):
+                return self._file_routes(method, user_id, route, query)
             if method == "POST" and route == "/v1/search":
                 return self._search(user_id, body)
             if method == "GET" and route == "/v1/documents":
@@ -247,6 +253,8 @@ class App:
             return Response.error(404, "not_found", "unknown route")
         except ForbiddenError as exc:
             return Response.error(403, "forbidden", str(exc))
+        except DeleteConflict as exc:
+            return Response.error(409, exc.code, str(exc))
         except PathError as exc:
             return Response.error(400, "bad_path", str(exc))
         except MultipartError as exc:
@@ -462,6 +470,187 @@ class App:
         log("folder created", user_id=user_id, library=library, path=rel)
         return Response.json(200, {"path": rel, "library": library, "wiki": False})
 
+    def _json_object(self, body: bytes) -> dict[str, Any]:
+        try:
+            obj = json.loads(body.decode("utf-8") or "{}")
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError("invalid JSON body") from exc
+        if not isinstance(obj, dict):
+            raise ValueError("JSON body must be an object")
+        return obj
+
+    def _delete_file(self, user_id: str, *, file_id: str | None = None, body: bytes | None = None) -> Response:
+        library = LIBRARY_PRIVATE
+        path = None
+        if body:
+            obj = self._json_object(body)
+            library = self._library_from_obj(obj)
+            if not file_id:
+                raw_id = obj.get("id") or obj.get("file_id")
+                if raw_id is not None and not isinstance(raw_id, str):
+                    raise ValueError("id must be a string")
+                file_id = raw_id.strip() if isinstance(raw_id, str) and raw_id.strip() else None
+            raw_path = obj.get("path") or obj.get("relative_path")
+            if raw_path is not None and not isinstance(raw_path, str):
+                raise ValueError("path must be a string")
+            path = raw_path.strip() if isinstance(raw_path, str) and raw_path.strip() else None
+        if not file_id and not path:
+            raise ValueError("id or path is required")
+
+        row = None
+        if file_id:
+            row = self.store.get_file(file_id)
+            if row is None or (row.user_id != user_id and not is_public_owner(row.user_id)):
+                return Response.error(404, "not_found", "file not found")
+            if is_public_owner(row.user_id) and not self._can_write_public(user_id):
+                raise ForbiddenError("public library is read-only for this user")
+            library = LIBRARY_PUBLIC if is_public_owner(row.user_id) else LIBRARY_PRIVATE
+            root = self._root_for_owner(row.user_id)
+            owner = row.user_id
+            path = row.inbox_relpath
+        else:
+            assert path is not None
+            root, owner = self._open_library(user_id, library, write=True)
+            rel = normalize_relative_path(path)
+            path = rel
+            row = self.store.get_file_by_inbox(owner, rel)
+
+        assert path is not None
+        md_rel = row.markdown_relpath if row else None
+        inbox_rels: list[str] = []
+        md_rels: list[str] = []
+        try:
+            fs = delete_file(root, path, md_rel)
+            inbox_rels = fs["inbox_relpaths"]
+            md_rels = fs["markdown_relpaths"]
+        except FileNotFoundError:
+            if row is None:
+                return Response.error(404, "not_found", "file not found")
+        if row:
+            self.store.remove_files([row.id])
+        task = self._maybe_reindex(owner, paths=[path], markdown_removed=bool(md_rels or (row and row.markdown_relpath)))
+        log("file deleted", user_id=user_id, library=library, path=path, file_id=row.id if row else "")
+        return self._delete_response(
+            library=library,
+            path=path,
+            kind="file",
+            file_ids=[row.id] if row else [],
+            files=max(len(inbox_rels), 1 if row else 0),
+            folders=0,
+            task=task,
+        )
+
+    def _delete_folder(
+        self,
+        user_id: str,
+        *,
+        body: bytes | None = None,
+        query: dict[str, list[str]] | None = None,
+    ) -> Response:
+        library = LIBRARY_PRIVATE
+        path = None
+        if body:
+            obj = self._json_object(body)
+            library = self._library_from_obj(obj)
+            raw_path = obj.get("path")
+            if raw_path is not None and not isinstance(raw_path, str):
+                raise ValueError("path must be a string")
+            path = raw_path.strip() if isinstance(raw_path, str) and raw_path.strip() else None
+        if query:
+            if path is None:
+                raw = (query.get("path") or [None])[0]
+                path = raw.strip() if isinstance(raw, str) and raw.strip() else None
+            if body is None or not body.strip():
+                library = self._library_from_query(query)
+        if not path:
+            raise ValueError("path is required")
+        root, owner = self._open_library(user_id, library, write=True)
+        rel = normalize_relative_path(path)
+        rows = self.store.list_files_under(owner, rel)
+        folders = 0
+        inbox_rels: list[str] = []
+        md_rels: list[str] = []
+        try:
+            fs = delete_folder(root, rel)
+            folders = int(fs["folders"])
+            inbox_rels = list(fs["inbox_relpaths"])
+            md_rels = list(fs["markdown_relpaths"])
+        except FileNotFoundError:
+            if not rows:
+                return Response.error(404, "not_found", "folder not found")
+        for row in rows:
+            if row.markdown_relpath and row.markdown_relpath not in md_rels:
+                self._unlink_markdown(root, row.markdown_relpath)
+                md_rels.append(row.markdown_relpath)
+        if rows:
+            self.store.remove_files([row.id for row in rows])
+        task = self._maybe_reindex(
+            owner,
+            paths=[rel],
+            markdown_removed=bool(md_rels or any(row.markdown_relpath for row in rows)),
+        )
+        log(
+            "folder deleted",
+            user_id=user_id,
+            library=library,
+            path=rel,
+            files=len(rows),
+            folders=folders,
+        )
+        file_count = len({*(row.inbox_relpath for row in rows), *inbox_rels})
+        return self._delete_response(
+            library=library,
+            path=rel,
+            kind="dir",
+            file_ids=[row.id for row in rows],
+            files=file_count,
+            folders=folders,
+            task=task,
+        )
+
+    def _unlink_markdown(self, root: Path, rel: str) -> None:
+        try:
+            path = safe_join(markdown_dir(root), rel)
+        except PathError:
+            return
+        if path.is_file():
+            path.unlink()
+
+    def _maybe_reindex(self, owner: str, *, paths: list[str], markdown_removed: bool) -> TaskRow | None:
+        if not markdown_removed:
+            return None
+        return self.store.insert_reindex_task(
+            owner,
+            max_attempts=self.settings.max_attempts,
+            payload={"reason": "delete", "paths": paths},
+        )
+
+    def _delete_response(
+        self,
+        *,
+        library: str,
+        path: str,
+        kind: str,
+        file_ids: list[str],
+        files: int,
+        folders: int,
+        task: TaskRow | None,
+    ) -> Response:
+        return Response.json(
+            200,
+            {
+                "library": library,
+                "deleted": {
+                    "path": path,
+                    "type": kind,
+                    "file_ids": file_ids,
+                    "files": files,
+                    "folders": folders,
+                },
+                "task": task_public(task) if task else None,
+            },
+        )
+
     def _tree(self, user_id: str, query: dict[str, list[str]]) -> Response:
         library = self._library_from_query(query)
         root, owner = self._open_library(user_id, library, write=False)
@@ -479,11 +668,15 @@ class App:
         rows = self.store.list_files(owner)
         return Response.json(200, {"library": library, "files": [file_public(r) for r in rows]})
 
-    def _file_routes(self, user_id: str, route: str, query: dict[str, list[str]]) -> Response:
+    def _file_routes(self, method: str, user_id: str, route: str, query: dict[str, list[str]]) -> Response:
         rest = route[len("/v1/files/") :]
         if rest.endswith("/content"):
+            if method != "GET":
+                return Response.error(404, "not_found", "unknown route")
             file_id = rest[: -len("/content")].rstrip("/")
             return self._file_content(user_id, file_id, query)
+        if method == "DELETE":
+            return self._delete_file(user_id, file_id=rest)
         return self._get_file(user_id, rest)
 
     def _get_file(self, user_id: str, file_id: str) -> Response:
@@ -841,6 +1034,9 @@ def make_handler(app: App) -> type[BaseHTTPRequestHandler]:
 
         def do_POST(self) -> None:
             self._dispatch("POST")
+
+        def do_DELETE(self) -> None:
+            self._dispatch("DELETE")
 
         def do_HEAD(self) -> None:
             self._dispatch("GET")

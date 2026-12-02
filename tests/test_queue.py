@@ -142,3 +142,57 @@ class QueueTests(unittest.TestCase):
         )
         self.assertEqual(row.markdown_size_bytes, 11)
         self.assertEqual(self.store.get_file(row.id).markdown_size_bytes, 11)
+
+    def test_list_files_under_and_like_escape(self):
+        self.store.insert_registered_file(
+            user_id="alice",
+            original_filename="a.md",
+            content_type="text/markdown",
+            sha256="a",
+            size_bytes=1,
+            inbox_relpath="docs/a.md",
+            markdown_relpath="docs/a.md",
+        )
+        self.store.insert_registered_file(
+            user_id="alice",
+            original_filename="b.md",
+            content_type="text/markdown",
+            sha256="b",
+            size_bytes=1,
+            inbox_relpath="docs-old/b.md",
+            markdown_relpath="docs-old/b.md",
+        )
+        self.store.insert_registered_file(
+            user_id="alice",
+            original_filename="c.md",
+            content_type="text/markdown",
+            sha256="c",
+            size_bytes=1,
+            inbox_relpath="a_b/c.md",
+            markdown_relpath="a_b/c.md",
+        )
+        under_docs = [r.inbox_relpath for r in self.store.list_files_under("alice", "docs")]
+        self.assertEqual(under_docs, ["docs/a.md"])
+        under_ab = [r.inbox_relpath for r in self.store.list_files_under("alice", "a_b")]
+        self.assertEqual(under_ab, ["a_b/c.md"])
+
+    def test_remove_files_detaches_running_task(self):
+        file_row, task = self._ingest("alice")
+        claimed = self.store.claim()
+        self.assertEqual(claimed.id, task.id)
+        self.store.remove_files([file_row.id])
+        self.assertIsNone(self.store.get_file(file_row.id))
+        running = self.store.get_task(task.id)
+        self.assertEqual(running.status, "running")
+        self.assertIsNone(running.file_id)
+        self.assertTrue(running.payload.get("deleted"))
+
+    def test_insert_reindex_coalesces(self):
+        first = self.store.insert_reindex_task("alice", max_attempts=3, payload={"reason": "delete"})
+        second = self.store.insert_reindex_task("alice", max_attempts=3, payload={"reason": "delete"})
+        self.assertEqual(first.id, second.id)
+        self.assertEqual(first.kind, "reindex")
+        self.assertEqual(first.stage, "qmd_update")
+        self.store.succeed(first.id)
+        third = self.store.insert_reindex_task("alice", max_attempts=3)
+        self.assertNotEqual(third.id, first.id)

@@ -1,11 +1,27 @@
 from __future__ import annotations
 
 import os
+import shutil
 from pathlib import Path
 from typing import Any
 
-from .paths import inbox_dir, markdown_dir, ensure_relative_dir, normalize_relative_path
+from .paths import (
+    ensure_relative_dir,
+    inbox_dir,
+    markdown_dir,
+    markdown_relpath_for,
+    normalize_relative_path,
+    safe_join,
+)
 from .queue import FileRow
+
+
+class DeleteConflict(Exception):
+    """Target exists but is the wrong type for this delete."""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
 
 
 def create_folder(user_root: Path, rel: str) -> str:
@@ -14,6 +30,84 @@ def create_folder(user_root: Path, rel: str) -> str:
     ensure_relative_dir(inbox_dir(user_root), rel)
     ensure_relative_dir(markdown_dir(user_root), rel)
     return rel
+
+
+def delete_file(user_root: Path, inbox_rel: str, markdown_rel: str | None = None) -> dict[str, Any]:
+    """Unlink one inbox file and its markdown counterpart. Leaves parent dirs."""
+    rel = normalize_relative_path(inbox_rel)
+    inbox_path = safe_join(inbox_dir(user_root), rel)
+    md_rel = markdown_rel or markdown_relpath_for(rel)
+    md_rel = normalize_relative_path(md_rel)
+    md_path = safe_join(markdown_dir(user_root), md_rel)
+
+    if inbox_path.is_dir() or (not inbox_path.exists() and md_path.is_dir() and not md_path.is_file()):
+        raise DeleteConflict("is_directory", "path is an existing folder")
+
+    inbox_existed = inbox_path.is_file()
+    md_existed = md_path.is_file()
+    if not inbox_existed and not md_existed:
+        raise FileNotFoundError(rel)
+
+    if inbox_existed:
+        inbox_path.unlink()
+    if md_existed:
+        md_path.unlink()
+
+    return {
+        "path": rel,
+        "type": "file",
+        "inbox_relpaths": [rel] if inbox_existed else [],
+        "markdown_relpaths": [md_rel] if md_existed else [],
+        "folders": 0,
+    }
+
+
+def delete_folder(user_root: Path, rel: str) -> dict[str, Any]:
+    """Remove a folder under inbox/ and markdown/, including descendants."""
+    rel = normalize_relative_path(rel)
+    inbox_path = safe_join(inbox_dir(user_root), rel)
+    md_path = safe_join(markdown_dir(user_root), rel)
+
+    if inbox_path.is_file() or md_path.is_file():
+        raise DeleteConflict("is_file", "path is a file")
+
+    inbox_is_dir = inbox_path.is_dir()
+    md_is_dir = md_path.is_dir()
+    if not inbox_is_dir and not md_is_dir:
+        raise FileNotFoundError(rel)
+
+    inbox_files = _list_files_under(inbox_path, inbox_dir(user_root)) if inbox_is_dir else []
+    markdown_files = _list_files_under(md_path, markdown_dir(user_root)) if md_is_dir else []
+    folders = 0
+    if inbox_is_dir:
+        folders = sum(1 for _dirpath, _dirnames, _filenames in os.walk(inbox_path))
+    elif md_is_dir:
+        folders = sum(1 for _dirpath, _dirnames, _filenames in os.walk(md_path))
+
+    if inbox_is_dir:
+        shutil.rmtree(inbox_path)
+    if md_is_dir:
+        shutil.rmtree(md_path)
+
+    return {
+        "path": rel,
+        "type": "dir",
+        "inbox_relpaths": inbox_files,
+        "markdown_relpaths": markdown_files,
+        "folders": folders,
+    }
+
+
+def _list_files_under(path: Path, root: Path) -> list[str]:
+    root_res = root.resolve()
+    out: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(path):
+        dirnames[:] = sorted(name for name in dirnames if not name.startswith("."))
+        for name in sorted(filenames):
+            if name.startswith("."):
+                continue
+            out.append(_rel_to(root_res, Path(dirpath) / name))
+    return out
 
 
 def build_inbox_tree(user_root: Path, files: list[FileRow], prefix: str | None = None) -> dict[str, Any]:

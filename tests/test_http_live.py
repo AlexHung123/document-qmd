@@ -124,3 +124,41 @@ class LiveHttpTests(unittest.TestCase):
         _header, _, body = raw.partition(b"\r\n\r\n")
         error = json.loads(body)
         self.assertEqual(error["error"], "too_large")
+
+    def test_delete_file_over_http(self):
+        payload = json.dumps(
+            {
+                "filename": "note.pdf",
+                "content_base64": base64.b64encode(b"%PDF").decode(),
+                "markdown": "# note",
+                "relative_path": "docs/note.pdf",
+            }
+        ).encode()
+        conn = self._conn()
+        conn.request(
+            "POST",
+            "/v1/files",
+            body=payload,
+            headers={"X-User-Id": "alice", "Content-Type": "application/json"},
+        )
+        resp = conn.getresponse()
+        uploaded = json.loads(resp.read())
+        conn.close()
+        self.assertEqual(resp.status, 202)
+        file_id = uploaded["file"]["id"]
+
+        conn = self._conn()
+        conn.request("DELETE", f"/v1/files/{file_id}", headers={"X-User-Id": "alice"})
+        resp = conn.getresponse()
+        body = json.loads(resp.read())
+        conn.close()
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(body["deleted"]["file_ids"], [file_id])
+        self.assertEqual(body["task"]["kind"], "reindex")
+
+        conn = self._conn()
+        conn.request("GET", f"/v1/files/{file_id}", headers={"X-User-Id": "alice"})
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        self.assertEqual(resp.status, 404)

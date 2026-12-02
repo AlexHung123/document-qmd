@@ -12,6 +12,9 @@ from .util import json_dumps, new_id, utcnow_iso
 
 STATUSES = ("pending", "running", "succeeded", "failed")
 STAGES = ("qmd_update", "qmd_embed")
+REINDEX_KIND = "reindex"
+INGEST_KIND = "ingest"
+_REMOVE_BATCH = 200
 
 
 class DuplicateInboxPath(Exception):
@@ -60,6 +63,14 @@ class TaskRow:
 
 def backoff_seconds(attempts: int) -> int:
     return min(300, 5 * (3 ** max(0, attempts - 1)))
+
+
+def _like_escape(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _chunks(items: list[str], size: int) -> list[list[str]]:
+    return [items[i : i + size] for i in range(0, len(items), size)]
 
 
 def _row_file(row: sqlite3.Row) -> FileRow:
@@ -254,9 +265,81 @@ class ControlStore:
         return file_row, task_row
 
     def delete_upload(self, file_id: str) -> None:
-        with self.transaction() as db:
-            db.execute("DELETE FROM tasks WHERE file_id=?", (file_id,))
-            db.execute("DELETE FROM files WHERE id=?", (file_id,))
+        self.remove_files([file_id])
+
+    def list_files_under(self, user_id: str, folder_rel: str) -> list[FileRow]:
+        """Files whose inbox path is `folder_rel` or a descendant."""
+        like = _like_escape(folder_rel) + "/%"
+        with self._lock:
+            rows = self._db.execute(
+                """
+                SELECT * FROM files
+                WHERE user_id=?
+                  AND (inbox_relpath=? OR inbox_relpath LIKE ? ESCAPE '\\')
+                ORDER BY inbox_relpath
+                """,
+                (user_id, folder_rel, like),
+            ).fetchall()
+        return [_row_file(r) for r in rows]
+
+    def remove_files(self, file_ids: list[str]) -> None:
+        """Drop file rows and non-running tasks. Detach running ingest first (FK)."""
+        ids = [item for item in file_ids if item]
+        if not ids:
+            return
+        now = utcnow_iso()
+        with self.transaction(immediate=True) as db:
+            for chunk in _chunks(ids, _REMOVE_BATCH):
+                placeholders = ",".join("?" * len(chunk))
+                running = db.execute(
+                    f"SELECT id, payload FROM tasks WHERE file_id IN ({placeholders}) AND status='running'",
+                    chunk,
+                ).fetchall()
+                for row in running:
+                    payload = json.loads(row["payload"] or "{}")
+                    payload["deleted"] = True
+                    db.execute(
+                        "UPDATE tasks SET file_id=NULL, payload=?, updated_at=? WHERE id=?",
+                        (json_dumps(payload), now, row["id"]),
+                    )
+                db.execute(f"DELETE FROM tasks WHERE file_id IN ({placeholders})", chunk)
+                db.execute(f"DELETE FROM files WHERE id IN ({placeholders})", chunk)
+
+    def insert_reindex_task(
+        self,
+        user_id: str,
+        *,
+        max_attempts: int,
+        payload: dict[str, Any] | None = None,
+    ) -> TaskRow:
+        """Enqueue qmd update+embed for a library. Coalesce with an open reindex."""
+        task_id = new_id()
+        now = utcnow_iso()
+        body = json_dumps(payload or {})
+        with self.transaction(immediate=True) as db:
+            existing = db.execute(
+                """
+                SELECT * FROM tasks
+                WHERE user_id=? AND kind=? AND status IN ('pending', 'running')
+                ORDER BY created_at ASC
+                LIMIT 1
+                """,
+                (user_id, REINDEX_KIND),
+            ).fetchone()
+            if existing is not None:
+                return _row_task(existing)
+            db.execute(
+                """
+                INSERT INTO tasks(
+                  id, user_id, kind, file_id, status, stage, attempts, max_attempts,
+                  run_after, last_error, payload, created_at, updated_at, started_at, finished_at
+                ) VALUES (?, ?, ?, NULL, 'pending', 'qmd_update', 0, ?, ?, NULL, ?, ?, ?, NULL, NULL)
+                """,
+                (task_id, user_id, REINDEX_KIND, max_attempts, now, body, now, now),
+            )
+            row = db.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+        assert row
+        return _row_task(row)
 
     def insert_registered_file(
         self,

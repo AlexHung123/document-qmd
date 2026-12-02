@@ -7,7 +7,7 @@ from .layout import ensure_public_tree, ensure_user_tree
 from .library import is_public_owner
 from .log import log
 from .qmd import QmdError, QmdRunner
-from .queue import ControlStore, TaskRow
+from .queue import INGEST_KIND, REINDEX_KIND, ControlStore, TaskRow
 
 
 class PermanentError(Exception):
@@ -59,15 +59,23 @@ class Worker:
         return True
 
     def run_stages(self, task: TaskRow) -> None:
-        if task.kind != "ingest":
+        if task.kind == REINDEX_KIND:
+            self._run_index(task)
+            return
+        if task.kind != INGEST_KIND:
             raise PermanentError(f"unknown task kind {task.kind}")
-        if not task.file_id:
-            raise PermanentError("ingest task missing file_id")
+        if task.payload.get("deleted") or not task.file_id:
+            log("ingest skipped; file deleted", task_id=task.id, user_id=task.user_id)
+            return
         file_row = self.store.get_file(task.file_id)
         if file_row is None:
-            raise PermanentError(f"file {task.file_id} not found")
+            log("ingest skipped; file missing", task_id=task.id, user_id=task.user_id, file_id=task.file_id)
+            return
         if not file_row.markdown_relpath:
             raise PermanentError("markdown missing; upload must include markdown")
+        self._run_index(task)
+
+    def _run_index(self, task: TaskRow) -> None:
         if is_public_owner(task.user_id):
             root = ensure_public_tree(self.settings.data_root, self.qmd)
         else:

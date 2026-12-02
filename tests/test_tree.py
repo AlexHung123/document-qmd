@@ -7,7 +7,7 @@ from pathlib import Path
 
 import support
 from dochub.paths import inbox_dir, markdown_dir
-from dochub.tree import _file_brief
+from dochub.tree import DeleteConflict, _file_brief, create_folder, delete_file, delete_folder
 from test_api import _file_body
 
 
@@ -177,3 +177,29 @@ class TreeTests(unittest.TestCase):
         unknown = _file_brief(row_unknown)
         self.assertEqual(unknown["inbox_size_bytes"], 3)
         self.assertNotIn("markdown_size_bytes", unknown)
+
+    def test_delete_file_and_folder_helpers(self):
+        root = self.data / "users" / "alice"
+        create_folder(root, "contracts/2024")
+        inbox = inbox_dir(root) / "contracts" / "2024" / "report.pdf"
+        md = markdown_dir(root) / "contracts" / "2024" / "report.md"
+        inbox.write_bytes(b"%PDF")
+        md.write_text("# r", encoding="utf-8")
+        result = delete_file(root, "contracts/2024/report.pdf")
+        self.assertEqual(result["type"], "file")
+        self.assertFalse(inbox.exists())
+        self.assertFalse(md.exists())
+        self.assertTrue((inbox_dir(root) / "contracts" / "2024").is_dir())
+        with self.assertRaises(DeleteConflict) as ctx:
+            delete_file(root, "contracts/2024")
+        self.assertEqual(ctx.exception.code, "is_directory")
+        nested = inbox_dir(root) / "contracts" / "2024" / "extra" / "x.pdf"
+        nested.parent.mkdir()
+        nested.write_bytes(b"x")
+        (markdown_dir(root) / "contracts" / "2024" / "extra").mkdir()
+        gone = delete_folder(root, "contracts/2024")
+        self.assertEqual(gone["type"], "dir")
+        self.assertFalse((inbox_dir(root) / "contracts" / "2024").exists())
+        self.assertTrue((inbox_dir(root) / "contracts").is_dir())
+        with self.assertRaises(FileNotFoundError):
+            delete_folder(root, "contracts/2024")
