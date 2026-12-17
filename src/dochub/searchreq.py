@@ -35,23 +35,44 @@ def flatten_query_field(text: str) -> str:
     return text.replace("\r", " ").replace("\n", " ").strip()
 
 
+def _dedupe_nonempty(values) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in values:
+        text = flatten_query_field(raw)
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        out.append(text)
+    return out
+
+
+def keyword_fallback_queries(req: SearchRequest) -> list[str]:
+    """Individual plain keyword queries for `qmd search`.
+
+    Distinct `lex` variants (such as simplified/traditional Chinese pairs) are
+    kept separate so they can be searched independently and merged, rather than
+    space-joined into an FTS5 implicit AND.
+    """
+    lex = _dedupe_nonempty(item.query for item in req.searches if item.type == "lex")
+    if lex:
+        return lex
+    other = _dedupe_nonempty(item.query for item in req.searches)
+    if other:
+        return other
+    raw = flatten_query_field(req.raw_query or "")
+    if raw:
+        return [raw]
+    fallback = flatten_query_field(req.query)
+    return [fallback] if fallback else []
+
+
 def keyword_fallback_query(req: SearchRequest) -> str:
     """Plain keyword text for `qmd search` after a hybrid failure.
 
     Never send a structured `lex:` / `vec:` document to BM25.
     """
-    lex = [flatten_query_field(item.query) for item in req.searches if item.type == "lex"]
-    lex = [text for text in lex if text]
-    if lex:
-        return " ".join(lex)
-    other = [flatten_query_field(item.query) for item in req.searches]
-    other = [text for text in other if text]
-    if other:
-        return " ".join(other)
-    raw = flatten_query_field(req.raw_query or "")
-    if raw:
-        return raw
-    return flatten_query_field(req.query)
+    return " ".join(keyword_fallback_queries(req))
 
 
 def _as_bool(value: Any, name: str, *, default: bool) -> bool:
@@ -132,9 +153,12 @@ def compose_qmd_query(
     typed = list(searches or [])
 
     if typed:
-        if query and query.strip():
-            raise ValueError("query and searches are mutually exclusive")
         types = {item.type for item in typed}
+        if query and query.strip():
+            # Legacy keyword-fallback clients may spread `{ mode: "search", query }`
+            # onto an existing `searches` payload. Accept it for `mode="search"`.
+            if mode != "search":
+                raise ValueError("query and searches are mutually exclusive")
         if mode in {"search", "vsearch"}:
             wanted = "lex" if mode == "search" else "vec"
             texts = [item.query for item in typed if item.type == wanted] or [item.query for item in typed]

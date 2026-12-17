@@ -40,6 +40,9 @@ class Settings:
     embed_timeout_seconds: int = 1800
     search_timeout_seconds: int = 20
     keyword_search_timeout_seconds: int = 30
+    hybrid_slots: int = 1
+    hybrid_wait_seconds: float = 5.0
+    status_cache_ttl_seconds: float = 15.0
     # User ids allowed to create or upload into the shared public library.
     # From DOCHUB_PUBLIC_CURATORS (comma-separated). Empty = no public writes.
     public_curators: tuple[str, ...] = ()
@@ -67,5 +70,8 @@ class Settings:
             embed_timeout_seconds=_env_int("DOCHUB_EMBED_TIMEOUT", 1800),
             search_timeout_seconds=_env_int("DOCHUB_SEARCH_TIMEOUT", 20),
             keyword_search_timeout_seconds=_env_int("DOCHUB_KEYWORD_SEARCH_TIMEOUT", 30),
+            hybrid_slots=max(1, _env_int("DOCHUB_HYBRID_SLOTS", 1)),
+            hybrid_wait_seconds=max(0.0, _env_float("DOCHUB_HYBRID_WAIT_SECONDS", 5.0)),
+            status_cache_ttl_seconds=max(0.0, _env_float("DOCHUB_STATUS_CACHE_TTL_SECONDS", 15.0)),
             public_curators=parse_curators(os.environ.get("DOCHUB_PUBLIC_CURATORS")),
         )

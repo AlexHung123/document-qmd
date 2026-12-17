@@ -66,6 +66,19 @@ def slice_lines(
     return rendered, start_no, max_lines
 
 
+def has_any_markdown(user_root: Path) -> bool:
+    """Return True if at least one indexed .md file exists under markdown/."""
+    root = markdown_dir(user_root)
+    if not root.is_dir():
+        return False
+    for _dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [name for name in dirnames if not name.startswith(".")]
+        for name in filenames:
+            if not name.startswith(".") and name.endswith(".md"):
+                return True
+    return False
+
+
 def list_markdown_relpaths(user_root: Path, prefix: str | None = None) -> list[str]:
     root = markdown_dir(user_root)
     if not root.is_dir():

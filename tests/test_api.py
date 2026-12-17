@@ -601,6 +601,87 @@ class ApiTests(unittest.TestCase):
         _send_header_line("Content-Disposition", md_disp)
         self.assertEqual(_filename_from_star(md_disp), "季度報告.md")
 
+    def test_search_skips_context_list_and_caches_qmd_status(self):
+        app, worker, qmd = support.make_app(self.data, status_cache_ttl_seconds=60.0)
+        try:
+            up = app.handle(
+                "POST",
+                "/v1/files",
+                self._headers(),
+                _file_body(markdown="# hello", relative="docs/note.md"),
+            )
+            self.assertEqual(up.status, 202)
+            # While pending, search must not spawn qmd status or context_list.
+            qmd.calls.clear()
+            r1 = app.handle(
+                "POST",
+                "/v1/search",
+                self._headers(),
+                json.dumps({"query": "hello", "mode": "query"}).encode(),
+            )
+            self.assertEqual(r1.status, 200)
+            self.assertEqual([c for c in qmd.calls if c[0] in {"status", "context_list"}], [])
+
+            # Finish ingest; first idle search checks qmd status once, second hits cache.
+            self.assertTrue(worker.process_one())
+            qmd.status_payload = {"totalDocuments": 1, "needsEmbedding": 0, "hasVectorIndex": True}
+            qmd.calls.clear()
+            r2 = app.handle(
+                "POST",
+                "/v1/search",
+                self._headers(),
+                json.dumps({"query": "hello", "mode": "query"}).encode(),
+            )
+            r3 = app.handle(
+                "POST",
+                "/v1/search",
+                self._headers(),
+                json.dumps({"query": "hello", "mode": "query"}).encode(),
+            )
+            self.assertEqual(r2.status, 200)
+            self.assertEqual(r3.status, 200)
+            self.assertEqual([c[0] for c in qmd.calls if c[0] == "status"], ["status"])
+            self.assertEqual([c[0] for c in qmd.calls if c[0] == "context_list"], [])
+        finally:
+            app.store.close()
+
+    def test_upload_rollback_cleans_written_inbox_file(self):
+        from unittest.mock import patch
+
+        with patch("dochub.httpapi.atomic_write_text", side_effect=OSError("disk full")):
+            resp = self.app.handle(
+                "POST",
+                "/v1/files",
+                self._headers(),
+                _file_body(filename="fail.pdf", content=b"%PDF", markdown="# m", relative="docs/fail.pdf"),
+            )
+        self.assertEqual(resp.status, 500)
+        self.assertFalse((self.data / "users" / "alice" / "inbox" / "docs" / "fail.pdf").exists())
+        self.assertFalse((self.data / "users" / "alice" / "markdown" / "docs" / "fail.md").exists())
+        self.assertEqual(self.app.store.list_files("alice"), [])
+
+    def test_same_stem_different_extension_uploads_keep_distinct_markdown(self):
+        r1 = self.app.handle(
+            "POST",
+            "/v1/files",
+            self._headers(),
+            _file_body(filename="report.pdf", content=b"%PDF", markdown="# pdf version", relative="docs/report.pdf"),
+        )
+        r2 = self.app.handle(
+            "POST",
+            "/v1/files",
+            self._headers(),
+            _file_body(filename="report.docx", content=b"PK", markdown="# docx version", relative="docs/report.docx"),
+        )
+        self.assertEqual(r1.status, 202)
+        self.assertEqual(r2.status, 202)
+        md1 = json.loads(r1.body)["file"]["markdown_relpath"]
+        md2 = json.loads(r2.body)["file"]["markdown_relpath"]
+        self.assertNotEqual(md1, md2)
+        root = self.data / "users" / "alice" / "markdown"
+        self.assertIn("# pdf version", (root / md1).read_text(encoding="utf-8"))
+        self.assertIn("# docx version", (root / md2).read_text(encoding="utf-8"))
+
 
 class ContentDispositionTests(unittest.TestCase):
     def test_ascii_filename_needs_no_star(self):

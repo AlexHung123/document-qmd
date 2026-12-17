@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 from pathlib import Path
 
 from .library import public_root
@@ -34,6 +35,20 @@ class LayoutError(RuntimeError):
     pass
 
 
+_ROOT_LOCKS_GUARD = threading.Lock()
+_ROOT_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _root_lock(root: Path) -> threading.Lock:
+    key = str(root)
+    with _ROOT_LOCKS_GUARD:
+        lock = _ROOT_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _ROOT_LOCKS[key] = lock
+        return lock
+
+
 def ensure_user_tree(data_root: Path, user_id: str, qmd) -> Path:
     """Create the fixed per-user root and a project-local QMD index.
 
@@ -44,12 +59,13 @@ def ensure_user_tree(data_root: Path, user_id: str, qmd) -> Path:
     """
     uid = parse_user_id(user_id)
     root = user_root(data_root, uid)
-    chmod_private_dir(root)
-    chmod_private_dir(inbox_dir(root))
-    chmod_private_dir(markdown_dir(root))
-    chmod_private_dir(qmd_dir(root))
-    _ensure_index_yml(qmd_dir(root) / "index.yml", markdown_dir(root))
-    _ensure_qmd_index(root, qmd)
+    with _root_lock(root):
+        chmod_private_dir(root)
+        chmod_private_dir(inbox_dir(root))
+        chmod_private_dir(markdown_dir(root))
+        chmod_private_dir(qmd_dir(root))
+        _ensure_index_yml(qmd_dir(root) / "index.yml", markdown_dir(root))
+        _ensure_qmd_index(root, qmd)
     return root
 
 
@@ -62,12 +78,13 @@ def ensure_public_tree(data_root: Path, qmd) -> Path:
       public/.qmd/       public index.yml + index.sqlite
     """
     root = public_root(data_root)
-    chmod_private_dir(root)
-    chmod_private_dir(inbox_dir(root))
-    chmod_private_dir(markdown_dir(root))
-    chmod_private_dir(qmd_dir(root))
-    _ensure_index_yml(qmd_dir(root) / "index.yml", markdown_dir(root))
-    _ensure_qmd_index(root, qmd)
+    with _root_lock(root):
+        chmod_private_dir(root)
+        chmod_private_dir(inbox_dir(root))
+        chmod_private_dir(markdown_dir(root))
+        chmod_private_dir(qmd_dir(root))
+        _ensure_index_yml(qmd_dir(root) / "index.yml", markdown_dir(root))
+        _ensure_qmd_index(root, qmd)
     return root
 
 

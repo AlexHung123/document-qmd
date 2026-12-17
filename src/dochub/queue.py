@@ -312,7 +312,12 @@ class ControlStore:
         max_attempts: int,
         payload: dict[str, Any] | None = None,
     ) -> TaskRow:
-        """Enqueue qmd update+embed for a library. Coalesce with an open reindex."""
+        """Enqueue qmd update+embed for a library. Coalesce with a pending reindex.
+
+        Never coalesce with an already-running reindex: it may have already
+        finished `qmd_update` and be inside `qmd_embed`, which would leave
+        newly deleted files in the index.
+        """
         task_id = new_id()
         now = utcnow_iso()
         body = json_dumps(payload or {})
@@ -320,7 +325,7 @@ class ControlStore:
             existing = db.execute(
                 """
                 SELECT * FROM tasks
-                WHERE user_id=? AND kind=? AND status IN ('pending', 'running')
+                WHERE user_id=? AND kind=? AND status='pending'
                 ORDER BY created_at ASC
                 LIMIT 1
                 """,
@@ -512,6 +517,53 @@ class ControlStore:
                 )
             updated = db.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
         return _row_task(updated)
+
+    def file_count(self, user_id: str) -> int:
+        with self._lock:
+            row = self._db.execute("SELECT COUNT(*) AS n FROM files WHERE user_id=?", (user_id,)).fetchone()
+        return int(row["n"]) if row else 0
+
+    def task_status_summary(self, user_id: str) -> dict[str, Any]:
+        with self._lock:
+            rows = self._db.execute(
+                """
+                SELECT status, stage, COUNT(*) AS n, MAX(finished_at) AS max_finished
+                FROM tasks
+                WHERE user_id=?
+                GROUP BY status, stage
+                """,
+                (user_id,),
+            ).fetchall()
+        update_pending = 0
+        embed_pending = 0
+        failed = 0
+        succeeded = 0
+        last_succeeded_at: str | None = None
+        for row in rows:
+            status = row["status"]
+            stage = row["stage"]
+            n = int(row["n"])
+            if status in {"pending", "running"}:
+                if stage == "qmd_update":
+                    update_pending += n
+                else:
+                    embed_pending += n
+            elif status == "failed":
+                failed += n
+            elif status == "succeeded":
+                succeeded += n
+                finished = row["max_finished"]
+                if finished and (last_succeeded_at is None or finished > last_succeeded_at):
+                    last_succeeded_at = finished
+        return {
+            "update_pending": update_pending,
+            "embed_pending": embed_pending,
+            "failed": failed,
+            "succeeded": succeeded,
+            "last_succeeded_at": last_succeeded_at,
+            "keyword_search_ready": update_pending == 0,
+            "queue_idle": update_pending == 0 and embed_pending == 0,
+        }
 
     def counts(self, user_id: str | None = None) -> dict[str, int]:
         sql = "SELECT status, COUNT(*) AS n FROM tasks"

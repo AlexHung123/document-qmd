@@ -84,6 +84,8 @@ def test_settings(data_root: Path, **overrides) -> Settings:
         update_timeout_seconds=5,
         embed_timeout_seconds=5,
         search_timeout_seconds=5,
+        hybrid_wait_seconds=0.0,
+        status_cache_ttl_seconds=0.0,
     )
     values.update(overrides)
     return Settings(**values)

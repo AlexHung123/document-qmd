@@ -196,3 +196,16 @@ class QueueTests(unittest.TestCase):
         self.store.succeed(first.id)
         third = self.store.insert_reindex_task("alice", max_attempts=3)
         self.assertNotEqual(third.id, first.id)
+
+    def test_insert_reindex_does_not_coalesce_with_running_task(self):
+        first = self.store.insert_reindex_task("alice", max_attempts=3, payload={"reason": "delete"})
+        claimed = self.store.claim()
+        self.assertEqual(claimed.id, first.id)
+        self.store.set_stage(first.id, "qmd_embed")
+        # A new delete while reindex is already in qmd_embed must enqueue a fresh pending reindex.
+        second = self.store.insert_reindex_task("alice", max_attempts=3, payload={"reason": "delete"})
+        self.assertNotEqual(second.id, first.id)
+        self.assertEqual(second.status, "pending")
+        # Additional deletes coalesce into that new pending task.
+        third = self.store.insert_reindex_task("alice", max_attempts=3, payload={"reason": "delete"})
+        self.assertEqual(third.id, second.id)

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import re
+import threading
+import time
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -42,7 +44,7 @@ from .documents import (
     read_markdown,
     similar_paths,
 )
-from .indexstatus import build_index_status
+from .indexstatus import build_index_status, build_search_readiness
 from .qmd import QmdError, QmdRunner
 from .queue import ControlStore, DuplicateInboxPath, FileRow, TaskRow
 from .scope import (
@@ -169,7 +171,42 @@ class App:
         self.settings = settings
         self.store = store
         self.qmd = qmd
-        self.hybrid_limiter = HybridLimiter()
+        self.hybrid_limiter = HybridLimiter(
+            size=settings.hybrid_slots,
+            wait_seconds=settings.hybrid_wait_seconds,
+        )
+        self._owner_locks_guard = threading.Lock()
+        self._owner_locks: dict[str, threading.Lock] = {}
+        self._status_cache_lock = threading.Lock()
+        self._status_cache: dict[str, tuple[float, tuple[Any, ...], Any]] = {}
+
+    def _owner_lock(self, owner: str) -> threading.Lock:
+        with self._owner_locks_guard:
+            lock = self._owner_locks.get(owner)
+            if lock is None:
+                lock = threading.Lock()
+                self._owner_locks[owner] = lock
+            return lock
+
+    def _invalidate_status_cache(self, owner: str) -> None:
+        with self._status_cache_lock:
+            self._status_cache.pop(owner, None)
+
+    def _cached_qmd_status(self, owner: str, user_root: Path, signature: tuple[Any, ...]) -> Any:
+        ttl = self.settings.status_cache_ttl_seconds
+        now = time.monotonic()
+        if ttl > 0:
+            with self._status_cache_lock:
+                entry = self._status_cache.get(owner)
+                if entry is not None and entry[0] > now and entry[1] == signature:
+                    return entry[2]
+        if not hasattr(self.qmd, "status"):
+            return None
+        value = self.qmd.status(user_root)
+        if ttl > 0:
+            with self._status_cache_lock:
+                self._status_cache[owner] = (time.monotonic() + ttl, signature, value)
+        return value
 
     def _can_write_public(self, user_id: str) -> bool:
         return can_write_public(self.settings.public_curators, user_id)
@@ -328,50 +365,68 @@ class App:
         else:
             rel = default_inbox_relpath(filename)
         file_id = new_id()
-        dest_probe = safe_join(inbox, rel)
-        if dest_probe.exists() and dest_probe.is_dir():
-            return Response.error(409, "is_directory", "relative_path is an existing folder")
-        rel = unique_relpath(inbox, rel, file_id)
-        md_rel = unique_relpath(md_root, markdown_relpath_for(rel), file_id)
-        md_body = merge_front_matter(
-            markdown_text,
-            {
-                "dochub_file_id": file_id,
-                "dochub_source": rel,
-                "dochub_original_filename": filename,
-                "dochub_content_type": declared_type or "",
-                "dochub_uploaded_at": utcnow_iso(),
-            },
-        )
-        payload = {
-            "inbox_relpath": rel,
-            "markdown_relpath": md_rel,
-            "original_filename": filename,
-            "content_type": declared_type,
-        }
-        try:
-            file_row, task_row = self.store.insert_upload(
-                user_id=owner,
-                original_filename=filename,
-                content_type=declared_type,
-                sha256=sha256_bytes(file_bytes),
-                size_bytes=len(file_bytes),
-                inbox_relpath=rel,
-                markdown_relpath=md_rel,
-                max_attempts=self.settings.max_attempts,
-                payload=payload,
-                file_id=file_id,
+        digest = sha256_bytes(file_bytes)
+        with self._owner_lock(owner):
+            dest_probe = safe_join(inbox, rel)
+            if dest_probe.exists() and dest_probe.is_dir():
+                return Response.error(409, "is_directory", "relative_path is an existing folder")
+            rel = unique_relpath(inbox, rel, file_id)
+            md_rel = unique_relpath(md_root, markdown_relpath_for(rel), file_id)
+            md_body = merge_front_matter(
+                markdown_text,
+                {
+                    "dochub_file_id": file_id,
+                    "dochub_source": rel,
+                    "dochub_original_filename": filename,
+                    "dochub_content_type": declared_type or "",
+                    "dochub_uploaded_at": utcnow_iso(),
+                },
             )
-        except DuplicateInboxPath:
-            return Response.error(409, "conflict", "file already exists at this relative_path")
-        try:
-            atomic_write_bytes(safe_join(inbox, rel), file_bytes)
+            payload = {
+                "inbox_relpath": rel,
+                "markdown_relpath": md_rel,
+                "original_filename": filename,
+                "content_type": declared_type,
+            }
+            try:
+                file_row, task_row = self.store.insert_upload(
+                    user_id=owner,
+                    original_filename=filename,
+                    content_type=declared_type,
+                    sha256=digest,
+                    size_bytes=len(file_bytes),
+                    inbox_relpath=rel,
+                    markdown_relpath=md_rel,
+                    max_attempts=self.settings.max_attempts,
+                    payload=payload,
+                    file_id=file_id,
+                )
+            except DuplicateInboxPath:
+                return Response.error(409, "conflict", "file already exists at this relative_path")
+            inbox_path = safe_join(inbox, rel)
             md_path = safe_join(md_root, md_rel)
-            atomic_write_text(md_path, md_body)
-            self.store.set_markdown_size_bytes(file_id, md_path.stat().st_size)
-        except Exception:
-            self.store.delete_upload(file_id)
-            raise
+            inbox_written = False
+            md_written = False
+            try:
+                atomic_write_bytes(inbox_path, file_bytes)
+                inbox_written = True
+                atomic_write_text(md_path, md_body)
+                md_written = True
+                self.store.set_markdown_size_bytes(file_id, md_path.stat().st_size)
+            except Exception:
+                if md_written:
+                    try:
+                        md_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                if inbox_written:
+                    try:
+                        inbox_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                self.store.delete_upload(file_id)
+                raise
+            self._invalidate_status_cache(owner)
         file_row = self.store.get_file(file_id) or file_row
         log(
             "upload stored",
@@ -528,6 +583,7 @@ class App:
                 return Response.error(404, "not_found", "file not found")
         if row:
             self.store.remove_files([row.id])
+        self._invalidate_status_cache(owner)
         task = self._maybe_reindex(owner, paths=[path], markdown_removed=bool(md_rels or (row and row.markdown_relpath)))
         log("file deleted", user_id=user_id, library=library, path=path, file_id=row.id if row else "")
         return self._delete_response(
@@ -584,6 +640,7 @@ class App:
                 md_rels.append(row.markdown_relpath)
         if rows:
             self.store.remove_files([row.id for row in rows])
+        self._invalidate_status_cache(owner)
         task = self._maybe_reindex(
             owner,
             paths=[rel],
@@ -719,7 +776,13 @@ class App:
         root, owner = self._open_library(user_id, library, write=False)
         index = None
         try:
-            index = build_index_status(self.store, owner, root, self.qmd)
+            index = build_search_readiness(
+                self.store,
+                owner,
+                root,
+                self.qmd,
+                qmd_status_loader=lambda user_root, sig: self._cached_qmd_status(owner, user_root, sig),
+            )
         except Exception as exc:
             log("index status failed", error=str(exc), user_id=user_id, library=library)
         fetch_limit = overfetch_limit(req.limit, scoped=prefix is not None)

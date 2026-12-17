@@ -4,7 +4,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from .documents import list_markdown_relpaths
+from .documents import has_any_markdown, list_markdown_relpaths
 from .paths import qmd_dir as _qmd_dir
 from .queue import ControlStore, TaskRow
 
@@ -319,6 +319,63 @@ def semantic_search_ready(
     return True
 
 
+def build_search_readiness(
+    store: ControlStore,
+    user_id: str,
+    user_root: Path,
+    qmd,
+    *,
+    qmd_status_loader=None,
+) -> dict[str, Any]:
+    """Lightweight readiness check for POST /v1/search.
+
+    Avoids loading full task/file tables, walking markdown/, or spawning
+    `qmd context list`. Only queries `qmd status` when the queue is idle and
+    the library is non-empty.
+    """
+    summary = store.task_status_summary(user_id)
+    file_count = store.file_count(user_id)
+    empty_library = file_count == 0 and not has_any_markdown(user_root)
+    if empty_library:
+        summary["keyword_search_ready"] = True
+
+    update_pending = int(summary["update_pending"])
+    embed_pending = int(summary["embed_pending"])
+    qmd_status = None
+    if not empty_library and update_pending == 0 and embed_pending == 0:
+        signature = (
+            file_count,
+            update_pending,
+            embed_pending,
+            int(summary["failed"]),
+            int(summary["succeeded"]),
+            summary["last_succeeded_at"],
+        )
+        if qmd_status_loader is not None:
+            try:
+                qmd_status = qmd_status_loader(user_root, signature)
+            except Exception:
+                qmd_status = None
+        elif hasattr(qmd, "status"):
+            try:
+                qmd_status = qmd.status(user_root)
+            except Exception:
+                qmd_status = None
+
+    semantic = semantic_search_ready(
+        empty_library=empty_library,
+        update_pending=update_pending,
+        embed_pending=embed_pending,
+        qmd_status=qmd_status,
+    )
+    keyword = bool(summary["keyword_search_ready"])
+    return {
+        "keyword_search_ready": keyword,
+        "semantic_search_ready": semantic,
+        "hint": None if semantic else SEMANTIC_HINT,
+    }
+
+
 def build_index_status(
     store: ControlStore,
     user_id: str,
@@ -326,11 +383,10 @@ def build_index_status(
     qmd,
 ) -> dict[str, Any]:
     queue = store.counts(user_id)
-    tasks = store.list_tasks(user_id=user_id, limit=10000)
-    files = store.list_files(user_id, limit=10000)
-    summary = _task_summary(tasks)
+    summary = store.task_status_summary(user_id)
+    file_count = store.file_count(user_id)
     markdown_count = len(list_markdown_relpaths(user_root))
-    empty_library = not files and markdown_count == 0
+    empty_library = file_count == 0 and markdown_count == 0
     if empty_library:
         summary["keyword_search_ready"] = True
 
@@ -371,7 +427,7 @@ def build_index_status(
         "hint": None if semantic else SEMANTIC_HINT,
         "queue": queue,
         "ingest": {
-            "files": len(files),
+            "files": file_count,
             "markdown_files": markdown_count,
             "update_pending": summary["update_pending"],
             "embed_pending": summary["embed_pending"],

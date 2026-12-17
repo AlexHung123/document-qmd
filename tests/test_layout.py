@@ -78,3 +78,33 @@ class LayoutTests(unittest.TestCase):
             with self.assertRaises(LayoutError):
                 ensure_user_tree(data, "alice", qmd)
             self.assertEqual(qmd.calls[0][0], "init")
+
+    def test_concurrent_ensure_user_tree_runs_init_once(self):
+        import threading
+        import time
+
+        class SlowInitQmd(support.FakeQmd):
+            def init_index(self, user_root: Path) -> None:
+                time.sleep(0.05)
+                super().init_index(user_root)
+
+        with tempfile.TemporaryDirectory() as raw:
+            data = Path(raw)
+            qmd = SlowInitQmd()
+            barrier = threading.Barrier(4)
+            errors: list[Exception] = []
+
+            def worker():
+                try:
+                    barrier.wait()
+                    ensure_user_tree(data, "alice", qmd)
+                except Exception as exc:
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=worker) for _ in range(4)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            self.assertEqual(errors, [])
+            self.assertEqual([c[0] for c in qmd.calls if c[0] == "init"], ["init"])

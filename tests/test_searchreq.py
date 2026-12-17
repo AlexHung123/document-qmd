@@ -80,6 +80,124 @@ class ComposeQmdQueryTests(unittest.TestCase):
         req = parse_search_body({"query": "hello", "mode": "query", "fallback": False})
         self.assertFalse(req.fallback)
 
+    def test_legacy_keyword_fallback_accepts_query_plus_lex_searches(self):
+        req = parse_search_body(
+            {
+                "mode": "search",
+                "query": "离职补偿 離職補償",
+                "searches": [
+                    {"type": "lex", "query": "离职补偿"},
+                    {"type": "lex", "query": "離職補償"},
+                ],
+            }
+        )
+        self.assertEqual(req.mode, "search")
+        self.assertEqual([item.query for item in req.searches], ["离职补偿", "離職補償"])
+
+    def test_legacy_keyword_fallback_accepts_query_plus_vec_searches_in_search_mode(self):
+        req = parse_search_body(
+            {
+                "mode": "search",
+                "query": "annual leave policy",
+                "searches": [{"type": "vec", "query": "annual leave policy"}],
+            }
+        )
+        self.assertEqual(req.mode, "search")
+        self.assertEqual(req.query, "annual leave policy")
+
+    def test_hybrid_searches_plus_query_still_rejected(self):
+        with self.assertRaises(ValueError):
+            parse_search_body(
+                {
+                    "mode": "query",
+                    "query": "hello",
+                    "searches": [{"type": "vec", "query": "hello"}],
+                }
+            )
+
+
+class MultiLexAndQueueTests(unittest.TestCase):
+    def test_multi_lex_search_runs_each_variant_and_merges_without_and(self):
+        class ScriptAwareQmd(support.FakeQmd):
+            def search(self, user_root: Path, query: str, **kwargs):
+                self.calls.append(("search", str(user_root), query, kwargs))
+                if query == "离职补偿":
+                    return [{"file": "qmd://markdown/cn.md", "line": 10, "score": 0.9}]
+                if query == "離職補償":
+                    return [{"file": "qmd://markdown/hk.md", "line": 5, "score": 0.8}]
+                return []
+
+        qmd = ScriptAwareQmd()
+        req = parse_search_body(
+            {
+                "mode": "search",
+                "searches": [
+                    {"type": "lex", "query": "离职补偿"},
+                    {"type": "lex", "query": "離職補償"},
+                ],
+            }
+        )
+        raw, fallback = search_with_fallback(
+            qmd, Path("/tmp/users/alice"), req, fetch_limit=10, semantic_ready=False, limiter=HybridLimiter()
+        )
+        self.assertIsNone(fallback)
+        self.assertEqual([c[2] for c in qmd.calls], ["离职补偿", "離職補償"])
+        self.assertEqual([item["file"] for item in raw], ["qmd://markdown/cn.md", "qmd://markdown/hk.md"])
+
+    def test_hybrid_fallback_runs_each_lex_variant_separately(self):
+        class ScriptAwareQmd(support.FakeQmd):
+            def search(self, user_root: Path, query: str, **kwargs):
+                self.calls.append(("search", str(user_root), query, kwargs))
+                if kwargs.get("mode") == "query":
+                    raise QmdError("timed out", reason="timeout")
+                if query == "離職補償":
+                    return [{"file": "qmd://markdown/hk.md", "line": 3, "score": 0.95}]
+                return []
+
+        qmd = ScriptAwareQmd()
+        req = parse_search_body(
+            {
+                "mode": "query",
+                "searches": [
+                    {"type": "lex", "query": "离职补偿"},
+                    {"type": "lex", "query": "離職補償"},
+                    {"type": "vec", "query": "离职补偿"},
+                ],
+            }
+        )
+        raw, fallback = search_with_fallback(
+            qmd, Path("/tmp/users/alice"), req, fetch_limit=10, semantic_ready=True, limiter=HybridLimiter()
+        )
+        self.assertEqual(fallback, {"reason": "timeout", "mode": "search"})
+        kw_calls = [c[2] for c in qmd.calls if c[3]["mode"] == "search"]
+        self.assertEqual(kw_calls, ["离职补偿", "離職補償"])
+        self.assertEqual([item["file"] for item in raw], ["qmd://markdown/hk.md"])
+
+    def test_hybrid_limiter_waits_for_slot_instead_of_immediate_busy(self):
+        import threading
+        import time
+
+        limiter = HybridLimiter(size=1, wait_seconds=1.0)
+        self.assertTrue(limiter.try_acquire(timeout=0))
+
+        def release_soon():
+            time.sleep(0.05)
+            limiter.release()
+
+        t = threading.Thread(target=release_soon)
+        t.start()
+        try:
+            qmd = support.FakeQmd()
+            req = parse_search_body({"query": "hello", "mode": "query"})
+            raw, fallback = search_with_fallback(
+                qmd, Path("/tmp/users/alice"), req, fetch_limit=10, semantic_ready=True, limiter=limiter
+            )
+        finally:
+            t.join()
+        self.assertIsNone(fallback)
+        self.assertEqual([c[3]["mode"] for c in qmd.calls], ["query"])
+        self.assertTrue(raw)
+
 
 class SearchFallbackTests(unittest.TestCase):
     def test_semantic_not_ready_skips_hybrid_and_uses_keyword(self):
