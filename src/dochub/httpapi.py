@@ -265,6 +265,12 @@ class App:
                 return self._upload(user_id, headers, body)
             if method == "POST" and route == "/v1/files/delete":
                 return self._delete_file(user_id, body=body)
+            if method == "POST" and route.startswith("/v1/files/") and route.endswith("/replace"):
+                raw_id = route[len("/v1/files/") : -len("/replace")].strip("/")
+                file_id = unquote(raw_id)
+                if not file_id or "/" in file_id:
+                    return Response.error(404, "not_found", "unknown route")
+                return self._replace_file(user_id, file_id, headers, body)
             if method == "POST" and route == "/v1/folders":
                 return self._create_folder(user_id, body)
             if method == "POST" and route == "/v1/folders/delete":
@@ -435,6 +441,122 @@ class App:
             task_id=task_row.id,
             inbox=rel,
             markdown=md_rel,
+        )
+        return Response.json(
+            202,
+            {
+                "file": file_public(file_row),
+                "task": task_public(task_row),
+            },
+        )
+
+    def _replace_file(self, user_id: str, file_id: str, headers: dict[str, str], body: bytes) -> Response:
+        content_type = headers.get("Content-Type") or headers.get("content-type") or ""
+        _filename, file_bytes, markdown_text, _relative_path, declared_type, library_raw = self._parse_upload(
+            content_type, body
+        )
+        requested_library = parse_library(library_raw) if library_raw is not None else None
+        if not file_bytes:
+            return Response.error(400, "empty_file", "upload is empty")
+        if not markdown_text or not markdown_text.strip():
+            return Response.error(400, "markdown_required", "markdown is required")
+        if len(file_bytes) > self.settings.max_upload_bytes:
+            return Response.error(413, "too_large", "file exceeds max upload size")
+
+        row = self.store.get_file(file_id)
+        if row is None or not self._file_visible(row, user_id):
+            return Response.error(404, "not_found", "file not found")
+        actual_library = LIBRARY_PUBLIC if is_public_owner(row.user_id) else LIBRARY_PRIVATE
+        if actual_library == LIBRARY_PUBLIC and not self._can_write_public(user_id):
+            raise ForbiddenError("public library is read-only for this user")
+        if requested_library is not None and requested_library != actual_library:
+            if actual_library == LIBRARY_PUBLIC:
+                raise ForbiddenError("cannot replace a public file via private library")
+            return Response.error(404, "not_found", "file not found")
+
+        owner = row.user_id
+        root = self._root_for_owner(owner)
+        inbox = inbox_dir(root)
+        md_root = markdown_dir(root)
+        digest = sha256_bytes(file_bytes)
+
+        with self._owner_lock(owner):
+            row = self.store.get_file(file_id)
+            if row is None or row.user_id != owner:
+                return Response.error(404, "not_found", "file not found")
+            inbox_rel = row.inbox_relpath
+            md_rel = row.markdown_relpath or unique_relpath(md_root, markdown_relpath_for(inbox_rel), row.id)
+            content_type_final = declared_type or row.content_type
+            inbox_path = safe_join(inbox, inbox_rel)
+            md_path = safe_join(md_root, md_rel)
+            md_body = merge_front_matter(
+                markdown_text,
+                {
+                    "dochub_file_id": row.id,
+                    "dochub_source": inbox_rel,
+                    "dochub_original_filename": row.original_filename,
+                    "dochub_content_type": content_type_final or "",
+                    "dochub_uploaded_at": row.created_at,
+                    "dochub_updated_at": utcnow_iso(),
+                },
+            )
+            payload = {
+                "reason": "replace",
+                "inbox_relpath": inbox_rel,
+                "markdown_relpath": md_rel,
+                "original_filename": row.original_filename,
+                "content_type": content_type_final,
+            }
+
+            prev_inbox = inbox_path.read_bytes() if inbox_path.is_file() else None
+            prev_md = md_path.read_bytes() if md_path.is_file() else None
+            inbox_written = False
+            md_written = False
+            try:
+                atomic_write_bytes(inbox_path, file_bytes)
+                inbox_written = True
+                atomic_write_text(md_path, md_body)
+                md_written = True
+                md_size = md_path.stat().st_size
+                file_row, task_row = self.store.replace_file(
+                    file_id=row.id,
+                    user_id=owner,
+                    content_type=content_type_final,
+                    sha256=digest,
+                    size_bytes=len(file_bytes),
+                    markdown_relpath=md_rel,
+                    markdown_size_bytes=md_size,
+                    max_attempts=self.settings.max_attempts,
+                    payload=payload,
+                )
+            except Exception:
+                if md_written:
+                    try:
+                        if prev_md is not None:
+                            atomic_write_bytes(md_path, prev_md)
+                        else:
+                            md_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                if inbox_written:
+                    try:
+                        if prev_inbox is not None:
+                            atomic_write_bytes(inbox_path, prev_inbox)
+                        else:
+                            inbox_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                raise
+            self._invalidate_status_cache(owner)
+
+        log(
+            "file replaced",
+            user_id=user_id,
+            library=actual_library,
+            file_id=file_row.id,
+            task_id=task_row.id,
+            inbox=file_row.inbox_relpath,
+            markdown=file_row.markdown_relpath,
         )
         return Response.json(
             202,
