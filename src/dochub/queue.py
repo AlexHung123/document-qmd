@@ -264,6 +264,70 @@ class ControlStore:
         assert file_row and task_row
         return file_row, task_row
 
+    def replace_file(
+        self,
+        *,
+        file_id: str,
+        user_id: str,
+        content_type: str | None,
+        sha256: str,
+        size_bytes: int,
+        markdown_relpath: str,
+        markdown_size_bytes: int,
+        max_attempts: int,
+        payload: dict[str, Any],
+        task_id: str | None = None,
+    ) -> tuple[FileRow, TaskRow]:
+        """Update an existing file row in place (same id/path) and enqueue re-ingest.
+
+        Drops any superseded pending ingest tasks for this file; running tasks are
+        kept intact so the new pending task runs immediately afterward.
+        """
+        task_id = task_id or new_id()
+        now = utcnow_iso()
+        with self.transaction(immediate=True) as db:
+            existing = db.execute(
+                "SELECT id FROM files WHERE id=? AND user_id=?",
+                (file_id, user_id),
+            ).fetchone()
+            if existing is None:
+                raise KeyError(file_id)
+            db.execute(
+                "DELETE FROM tasks WHERE file_id=? AND kind=? AND status='pending'",
+                (file_id, INGEST_KIND),
+            )
+            db.execute(
+                """
+                INSERT INTO tasks(
+                  id, user_id, kind, file_id, status, stage, attempts, max_attempts,
+                  run_after, last_error, payload, created_at, updated_at, started_at, finished_at
+                ) VALUES (?, ?, 'ingest', ?, 'pending', 'qmd_update', 0, ?, ?, NULL, ?, ?, ?, NULL, NULL)
+                """,
+                (task_id, user_id, file_id, max_attempts, now, json_dumps(payload), now, now),
+            )
+            db.execute(
+                """
+                UPDATE files
+                SET content_type=?, sha256=?, size_bytes=?, markdown_relpath=?,
+                    markdown_size_bytes=?, task_id=?
+                WHERE id=? AND user_id=?
+                """,
+                (
+                    content_type,
+                    sha256,
+                    size_bytes,
+                    markdown_relpath,
+                    markdown_size_bytes,
+                    task_id,
+                    file_id,
+                    user_id,
+                ),
+            )
+            file_raw = db.execute("SELECT * FROM files WHERE id=?", (file_id,)).fetchone()
+            task_raw = db.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+        assert file_raw and task_raw
+        return _row_file(file_raw), _row_task(task_raw)
+
     def delete_upload(self, file_id: str) -> None:
         self.remove_files([file_id])
 

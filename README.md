@@ -91,6 +91,7 @@ X-User-Id: alice
 | POST | `/v1/folders/delete` | 要 | 遞迴刪資料夾（inbox 同 markdown）；亦可用 `DELETE /v1/folders?path=` |
 | GET | `/v1/tree` | 要 | 該用戶資料夾樹；`?path=` 可睇子樹 |
 | POST | `/v1/files` | 要 | 落盤 + 入隊列 |
+| POST | `/v1/files/{id}/replace` | 要 | 原地替換 inbox + markdown（保留原 `file.id`、路徑與原檔名）並重新入隊列索引 |
 | GET | `/v1/files` | 要 | 該用戶檔案列表 |
 | GET | `/v1/files/{id}` | 要 | 檔案 + 任務 |
 | DELETE | `/v1/files/{id}` | 要 | 刪檔（inbox + markdown + 登記）；亦可用 `POST /v1/files/delete` |
